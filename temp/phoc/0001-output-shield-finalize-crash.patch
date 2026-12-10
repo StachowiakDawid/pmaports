@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StachowiakDawid <dawidos234@gmail.com>
+Date: Wed, 9 Dec 2026 19:45:28 +0100
+Subject: [PATCH] output-shield: don't unmap a freed color_rect during finalize
+
+When the output shield is finalized while its lower() fade animation is
+still playing, g_clear_object() on the animation disposes it; dispose
+skips the still-playing animation (timed-animation.c: phoc_animation_dispose
+-> phoc_timed_animation_skip), and skip emits "done". The shield's "done"
+handler on_animation_done() calls stop_render(), which unconditionally did
+
+    phoc_bling_unmap (PHOC_BLING (self->color_rect));
+
+But finalize clears color_rect *before* the animation, so at that point
+color_rect is NULL and the call aborts with:
+
+    phoc-bling:ERROR:../src/bling.c:83:phoc_bling_unmap:
+      assertion failed: (PHOC_IS_BLING (self))
+
+This fires in practice on the resume after the screen was blanked via the
+PowerSaveMode shield, when the output is torn down mid-fade.
+
+Fix it two ways: guard the color_rect unmap in stop_render() (mirroring the
+spinner guard right below it), and disconnect the "done" handler at the top
+of finalize() so the dispose-time skip can no longer re-enter stop_render().
+---
+ src/output-shield.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/output-shield.c b/src/output-shield.c
+index ec24e1b..f6c127e 100644
+--- a/src/output-shield.c
++++ b/src/output-shield.c
+@@ -135,7 +135,8 @@ stop_render (PhocOutputShield *self)
+ {
+   PhocRenderer *renderer = phoc_server_get_renderer (phoc_server_get_default ());
+ 
+-  phoc_bling_unmap (PHOC_BLING (self->color_rect));
++  if (self->color_rect)
++    phoc_bling_unmap (PHOC_BLING (self->color_rect));
+   if (self->spinner)
+     phoc_bling_unmap (PHOC_BLING (self->spinner));
+ 
+@@ -206,6 +207,14 @@ phoc_output_shield_finalize (GObject *object)
+ {
+   PhocOutputShield *self = PHOC_OUTPUT_SHIELD (object);
+ 
++  /*
++   * Disposing the animation below skips it if it is still playing, and skipping
++   * emits "done" -> on_animation_done() -> stop_render(). Disconnect that handler
++   * first so it cannot re-enter stop_render() after color_rect has been cleared.
++   */
++  if (self->animation)
++    g_signal_handlers_disconnect_by_func (self->animation, on_animation_done, self);
++
+   set_output (self, NULL);
+   stop_render (self);
+ 
+-- 
+2.56.1
+
