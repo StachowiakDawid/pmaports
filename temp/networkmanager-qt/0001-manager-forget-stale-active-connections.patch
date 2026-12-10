@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StachowiakDawid <dawidos234@gmail.com>
+Date: Thu, 10 Dec 2026 18:50:00 +0100
+Subject: [PATCH] manager: forget active connections NetworkManager no longer
+ has
+
+findRegisteredActiveConnection() keeps a path from ActiveConnections in
+m_activeConnections with a null pointer until the object is created. If
+the removal of that path is never seen (a PropertiesChanged signal the
+bus dropped while the client was busy), the object can never be created
+and the path stays: every activeConnections() call then makes the
+blocking GetAll calls for it again.
+
+On a Galaxy S10+ with Plasma Mobile a burst of 864 activations of the
+mobile data connection in 75 s left plasmashell with three such paths;
+the network indicator called activeConnections() on every update and
+plasmashell used 90% CPU until it was restarted.
+
+When the object cannot be created, check once whether NetworkManager
+still exports the path; if not, drop it and announce the removal from
+the event loop.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: StachowiakDawid <dawidos234@gmail.com>
+---
+ src/manager.cpp | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/src/manager.cpp b/src/manager.cpp
+index 1ac6648..ebadeae 100644
+--- a/src/manager.cpp
++++ b/src/manager.cpp
+@@ -302,6 +302,23 @@ NetworkManager::ActiveConnection::Ptr NetworkManager::NetworkManagerPrivate::fin
+                 }
+             } else {
+                 activeConnection.clear();
++                // A path NetworkManager no longer exports (its removal from
++                // ActiveConnections was not seen, e.g. a signal dropped while
++                // the client was busy) would otherwise stay in the map and be
++                // looked up again with blocking D-Bus calls on every
++                // activeConnections() call, for as long as the process runs.
++                // Forget it once NetworkManager confirms it is gone; announce
++                // the removal from the event loop, not from inside a getter.
++                if (contains && retrieveInitialProperties(QStringLiteral("org.freedesktop.NetworkManager.Connection.Active"), uni).isEmpty()) {
++                    m_activeConnections.remove(uni);
++                    QMetaObject::invokeMethod(
++                        this,
++                        [this, uni]() {
++                            Q_EMIT activeConnectionRemoved(uni);
++                            Q_EMIT activeConnectionsChanged();
++                        },
++                        Qt::QueuedConnection);
++                }
+             }
+         }
+     }
