@@ -1,8 +1,8 @@
-From ce87d29b39637c771db2249b274a06bf6a2b3e6e Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StachowiakDawid <dawidos234@gmail.com>
-Date: Mon, 23 Nov 2026 18:38:09 +0100
+Date: Thu, 10 Dec 2026 18:40:00 +0100
 Subject: [PATCH] wifi: brcmfmac: BCM4375 PCIe support, IPC rev 7 fixes,
- link-loss resume
+ link-loss resume, Nexmon monitor
 
 BCM4375 (802.11ax combo chip of the Galaxy S10 family) on PCIe:
 
@@ -42,6 +42,44 @@ BCM4375 (802.11ax combo chip of the Galaxy S10 family) on PCIe:
  - msgbuf: the flowring is published before its hash entry and a
    packet for a ring that is not set up is dropped; a transmit racing
    with ring creation oopsed in skb_queue_tail().
+ - System suspend is kept out of the asynchronous firmware setup.
+   brcmf_pcie_setup() runs from the firmware loader's work item, which
+   is not freezable, and the wakeup source held since a re-probe is
+   ignored by a plain write to /sys/power/state. A suspend requested
+   right after a resume therefore ran brcmf_pcie_pm_enter_D3() on a
+   half-built device (D3 inform through a zero mailbox address, a wait
+   on an uninitialised wait queue, the link turned off under the
+   download). The setup is tracked in one setup_state word (PENDING,
+   DONE, FAILED; smp_store_release()/smp_load_acquire()); ->prepare()
+   waits up to 10 s for a running setup, ->suspend() returns -EBUSY if
+   it is still running, and a failed setup is left alone by ->suspend()
+   and ->resume().
+
+Nexmon firmware (802.11 monitor RX and frame injection), all of it
+inactive unless the monitor_force module parameter is set:
+
+ - monitor_force (default 0) forces MONITOR, MONITOR_FLAG and
+   MONITOR_FMT_RADIOTAP on after the feature_disable mask. The firmware
+   "cap" iovar does not report monitor, and Nexmon does not change it.
+ - Opening the monitor netdev is idempotent: firmware that already has
+   monitor mode on at open time (mon_fw_preset, kept for the device
+   lifetime) gets the value 2, which the Nexmon RX hook tests for to
+   prepend its radiotap header; other firmware keeps 0 -> 3.
+ - RX: Nexmon passes monitor frames up as 802.3 completions on ifidx 0.
+   While mon_fw_preset is set and the monitor netdev runs, such frames
+   are recognised (channel in CHANNEL and XCHANNEL equal, Nexmon's
+   it_present, frame found again at offset 86 or 88), the frame the MAC
+   wrote is taken and a radiotap header (FLAGS with FCS, CHANNEL,
+   signal, noise, XCHANNEL) is written in front of it. On 2.4 GHz the
+   firmware's own head of the packet is truncated and data_offset is
+   reported modulo 1024; the frame boundaries were checked against the
+   FCS of 23 dumped frames from both bands. Anything else takes the old
+   path.
+ - TX: frames written to the monitor netdev (radiotap + 802.11) are
+   wrapped in one NEX_INJECT_FRAME (ioctl 408) record of type 1 and sent
+   from a work item, since the dcmd ring sleeps and ndo_start_xmit runs
+   in atomic context. The queue is capped, and the work is cancelled and
+   the queue drained in brcmf_detach().
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
@@ -49,13 +87,16 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Signed-off-by: StachowiakDawid <dawidos234@gmail.com>
 ---
  .../broadcom/brcm80211/brcmfmac/chip.c        |   1 +
+ .../broadcom/brcm80211/brcmfmac/core.c        | 153 +++-
+ .../broadcom/brcm80211/brcmfmac/core.h        |   7 +
+ .../broadcom/brcm80211/brcmfmac/feature.c     |  37 +
  .../broadcom/brcm80211/brcmfmac/flowring.c    |  12 +-
- .../broadcom/brcm80211/brcmfmac/msgbuf.c      |  64 ++
+ .../broadcom/brcm80211/brcmfmac/msgbuf.c      | 277 ++++++
  .../broadcom/brcm80211/brcmfmac/msgbuf.h      |   5 +
- .../broadcom/brcm80211/brcmfmac/pcie.c        | 671 +++++++++++++++---
+ .../broadcom/brcm80211/brcmfmac/pcie.c        | 791 ++++++++++++++++--
  .../broadcom/brcm80211/brcmfmac/pcie.h        |   2 +
  .../broadcom/brcm80211/include/brcm_hw_ids.h  |   4 +
- 7 files changed, 662 insertions(+), 97 deletions(-)
+ 10 files changed, 1187 insertions(+), 102 deletions(-)
 
 diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c
 index 4adc0d0e42..292d5b7d6d 100644
@@ -69,6 +110,280 @@ index 4adc0d0e42..292d5b7d6d 100644
  	case BRCM_CC_4377_CHIP_ID:
  		return 0x170000;
  	case BRCM_CC_4378_CHIP_ID:
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+index 92ec269f43..ce5fcceb55 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+@@ -699,11 +699,25 @@ void brcmf_net_detach(struct net_device *ndev, bool locked)
+ 	}
+ }
+ 
++/*
++ * Values for BRCMF_C_SET_MONITOR.
++ *
++ * Stock firmware with native monitor support is switched on with 3, as
++ * upstream always did.
++ *
++ * Nexmon firmware compares the value for equality: only wlc->monitor == 2
++ * takes its RX hook that prepends a radiotap header and hands the frame to
++ * the host. With 3 the frame would go down the stock path without that
++ * header, while monitor_force makes brcmf_netif_mon_rx() expect one.
++ */
++#define BRCMF_MONITOR_NEXMON_RADIOTAP	2
++#define BRCMF_MONITOR_DEFAULT		3
++
+ static int brcmf_net_mon_open(struct net_device *ndev)
+ {
+ 	struct brcmf_if *ifp = netdev_priv(ndev);
+ 	struct brcmf_pub *drvr = ifp->drvr;
+-	u32 monitor;
++	u32 monitor, want;
+ 	int err;
+ 
+ 	brcmf_dbg(TRACE, "Enter\n");
+@@ -712,12 +726,35 @@ static int brcmf_net_mon_open(struct net_device *ndev)
+ 	if (err) {
+ 		bphy_err(drvr, "BRCMF_C_GET_MONITOR error (%d)\n", err);
+ 		return err;
+-	} else if (monitor) {
+-		bphy_err(drvr, "Monitor mode is already enabled\n");
+-		return -EEXIST;
+ 	}
+ 
+-	monitor = 3;
++	/*
++	 * Upstream refuses to open the netdev (-EEXIST) when the firmware
++	 * already reports monitor mode as on. Nexmon-patched firmware turns
++	 * monitor on by itself at init, so that check made the monitor
++	 * interface impossible to bring up. Treat the open as idempotent
++	 * instead, and remember that the firmware came up that way: it is the
++	 * only hint the driver has that it talks to Nexmon. The flag is kept
++	 * for the lifetime of the device because brcmf_net_mon_stop() writes 0,
++	 * so a later open would no longer see it.
++	 */
++	if (monitor)
++		drvr->mon_fw_preset = true;
++
++	want = drvr->mon_fw_preset ? BRCMF_MONITOR_NEXMON_RADIOTAP :
++				     BRCMF_MONITOR_DEFAULT;
++	if (monitor == want) {
++		/* Already in the wanted mode: leave the firmware alone. */
++		brcmf_dbg(INFO, "monitor mode %u already set by firmware\n",
++			  monitor);
++		return 0;
++	}
++
++	if (monitor)
++		bphy_info_once(drvr, "firmware monitor mode %u, switching to %u\n",
++			       monitor, want);
++
++	monitor = want;
+ 	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_MONITOR, monitor);
+ 	if (err)
+ 		bphy_err(drvr, "BRCMF_C_SET_MONITOR error (%d)\n", err);
+@@ -742,9 +779,108 @@ static int brcmf_net_mon_stop(struct net_device *ndev)
+ 	return err;
+ }
+ 
++/*
++ * Nexmon frame injection (the TX mirror of the monitor RX path).
++ *
++ * The Nexmon firmware adds a vendor ioctl, NEX_INJECT_FRAME, that takes a
++ * buffer of one or more records
++ *
++ *	struct { __le16 len; u8 pad; u8 type; u8 data[]; }
++ *
++ * and, for each record whose len is non-zero and still fits the buffer,
++ * injects "data" as a raw 802.11 frame (firmware inject_frame() -> wlc_sendctl,
++ * see the bcm4375b1 injection patch). "len" counts the four header bytes plus
++ * the data; "type" 1 means the data already starts with a radiotap header,
++ * which the firmware parses (it_len) and strips, so frames written to the
++ * monitor netdev by aireplay/scapy/libpcap can be passed through unchanged.
++ * The firmware stops at the first record with len == 0, so a terminating
++ * all-zero header is appended.
++ *
++ * The ioctl travels down the dcmd ring, which sleeps until the firmware
++ * answers, so it cannot run from ndo_start_xmit (BH disabled, tx lock held).
++ * start_xmit builds the record and queues it; brcmf_mon_tx_worker() does the
++ * sleeping brcmf_fil_cmd_data_set() in process context.
++ */
++#define BRCMF_NEX_INJECT_FRAME		408
++#define BRCMF_NEX_INJECT_TYPE_RADIOTAP	1
++#define BRCMF_NEX_INJECT_TERM		4	/* zero header that ends the list */
++#define BRCMF_NEX_INJECT_QLEN		64	/* cap the deferred TX backlog */
++
++struct brcmf_nex_inject_hdr {
++	__le16 len;
++	u8 pad;
++	u8 type;
++} __packed;
++
++static void brcmf_mon_tx_worker(struct work_struct *work)
++{
++	struct brcmf_pub *drvr = container_of(work, struct brcmf_pub,
++					      mon_tx_work);
++	struct brcmf_if *ctl_ifp = brcmf_get_ifp(drvr, 0);
++	struct sk_buff *inj;
++
++	while ((inj = skb_dequeue(&drvr->mon_tx_queue))) {
++		if (ctl_ifp)
++			(void)brcmf_fil_cmd_data_set(ctl_ifp,
++						     BRCMF_NEX_INJECT_FRAME,
++						     inj->data, inj->len);
++		dev_kfree_skb(inj);
++	}
++}
++
+ static netdev_tx_t brcmf_net_mon_start_xmit(struct sk_buff *skb,
+ 					    struct net_device *ndev)
+ {
++	struct brcmf_if *ifp = netdev_priv(ndev);
++	struct brcmf_pub *drvr = ifp->drvr;
++	unsigned int tx_bytes = skb->len;
++	struct brcmf_nex_inject_hdr *hdr;
++	struct sk_buff *inj;
++	u32 rec_len;
++	int err = -EOPNOTSUPP;
++
++	/*
++	 * Upstream drops every frame written to the monitor netdev. With the
++	 * Nexmon firmware (mon_fw_preset, the same hint the RX path keys off)
++	 * wrap the radiotap frame in a NEX_INJECT_FRAME record and queue it for
++	 * the worker, which sends it down the dcmd ring so the firmware
++	 * transmits it as raw 802.11. Any other firmware keeps the upstream
++	 * drop behaviour.
++	 */
++	if (!drvr->mon_fw_preset)
++		goto out;
++	if (skb->len < sizeof(struct ieee80211_radiotap_header))
++		goto out;
++	if (skb_queue_len(&drvr->mon_tx_queue) >= BRCMF_NEX_INJECT_QLEN)
++		goto out;
++
++	rec_len = sizeof(*hdr) + skb->len;
++	if (rec_len + BRCMF_NEX_INJECT_TERM > BRCMF_DCMD_MAXLEN)
++		goto out;
++
++	inj = dev_alloc_skb(rec_len + BRCMF_NEX_INJECT_TERM);
++	if (!inj)
++		goto out;
++
++	hdr = skb_put(inj, sizeof(*hdr));
++	hdr->len = cpu_to_le16(rec_len);
++	hdr->pad = 0;
++	hdr->type = BRCMF_NEX_INJECT_TYPE_RADIOTAP;
++	skb_put_data(inj, skb->data, skb->len);
++	/* zero header so the firmware's record loop terminates cleanly */
++	memset(skb_put(inj, BRCMF_NEX_INJECT_TERM), 0, BRCMF_NEX_INJECT_TERM);
++
++	skb_queue_tail(&drvr->mon_tx_queue, inj);
++	schedule_work(&drvr->mon_tx_work);
++	err = 0;
++
++out:
++	if (err) {
++		ndev->stats.tx_dropped++;
++	} else {
++		ndev->stats.tx_packets++;
++		ndev->stats.tx_bytes += tx_bytes;
++	}
+ 	dev_kfree_skb_any(skb);
+ 
+ 	return NETDEV_TX_OK;
+@@ -1372,6 +1508,9 @@ int brcmf_attach(struct device *dev)
+ 
+ 	mutex_init(&drvr->proto_block);
+ 
++	skb_queue_head_init(&drvr->mon_tx_queue);
++	INIT_WORK(&drvr->mon_tx_work, brcmf_mon_tx_worker);
++
+ 	/* Link to bus module */
+ 	drvr->hdrlen = 0;
+ 
+@@ -1478,6 +1617,10 @@ void brcmf_detach(struct device *dev)
+ 	if (drvr == NULL)
+ 		return;
+ 
++	/* stop deferred Nexmon monitor TX before proto/interfaces go away */
++	cancel_work_sync(&drvr->mon_tx_work);
++	skb_queue_purge(&drvr->mon_tx_queue);
++
+ #ifdef CONFIG_INET
+ 	unregister_inetaddr_notifier(&drvr->inetaddr_notifier);
+ #endif
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h
+index 399b6810e3..0016a065d6 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h
+@@ -118,6 +118,13 @@ struct brcmf_pub {
+ 	struct brcmf_if *iflist[BRCMF_MAX_IFS];
+ 	s32 if2bss[BRCMF_MAX_IFS];
+ 	struct brcmf_if *mon_if;
++	/* firmware had monitor mode on before the driver asked (Nexmon) */
++	bool mon_fw_preset;
++	/* Nexmon monitor TX: ndo_start_xmit cannot sleep on the dcmd ring, so
++	 * injected frames are queued here and sent from mon_tx_work.
++	 */
++	struct sk_buff_head mon_tx_queue;
++	struct work_struct mon_tx_work;
+ 
+ 	struct mutex proto_block;
+ 	unsigned char proto_buf[BRCMF_DCMD_MAXLEN];
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
+index cc19e5e7eb..551fcf334e 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
+@@ -19,6 +19,31 @@
+ 
+ #define BRCMF_FW_UNSUPPORTED	23
+ 
++/*
++ * monitor_force: force-enable the monitor-mode feature flags regardless of what
++ * the firmware "cap" iovar advertises.
++ *
++ * Mainline brcmfmac only exposes NL80211_IFTYPE_MONITOR (and selects the RX
++ * radiotap framing) when the firmware reports "monitor"/"rtap" in its "cap"
++ * string. The stock Samsung BCM4375 firmware (and Nexmon firmware patches,
++ * which bolt monitor mode on without touching the "cap" string) do not report
++ * it, so monitor stays invisible even though the dongle can do it.
++ *
++ * With monitor_force=1 the driver sets MONITOR | MONITOR_FLAG |
++ * MONITOR_FMT_RADIOTAP. MONITOR_FLAG makes brcmf_setup_ifmodes() advertise the
++ * monitor iftype so a monitor vif can be created; MONITOR_FMT_RADIOTAP makes
++ * brcmf_netif_mon_rx() pass frames up unmodified (the Nexmon firmware already
++ * prepends a radiotap header) instead of synthesising an empty one.
++ *
++ * Default 0 (no change from upstream). This only affects RX / iface exposure;
++ * frame injection goes through the existing BRCMF_VNDR_CMDS_DCMD vendor command,
++ * not through this flag.
++ */
++static int brcmf_monitor_force;
++module_param_named(monitor_force, brcmf_monitor_force, int, 0444);
++MODULE_PARM_DESC(monitor_force,
++		 "Force-enable monitor-mode feature flags (Nexmon); default 0");
++
+ /*
+  * expand feature list to array of feature strings.
+  */
+@@ -367,6 +392,18 @@ void brcmf_feat_attach(struct brcmf_pub *drvr)
+ 		/* no quirks */
+ 		break;
+ 	}
++
++	/*
++	 * Force monitor-mode flags on last (after feature_disable), so a
++	 * Nexmon firmware that does not advertise them in its "cap" string can
++	 * still expose a monitor interface and deliver radiotap frames.
++	 */
++	if (brcmf_monitor_force) {
++		ifp->drvr->feat_flags |= BIT(BRCMF_FEAT_MONITOR) |
++					 BIT(BRCMF_FEAT_MONITOR_FLAG) |
++					 BIT(BRCMF_FEAT_MONITOR_FMT_RADIOTAP);
++		brcmf_dbg(INFO, "monitor_force: monitor feature flags forced on\n");
++	}
+ }
+ 
+ void brcmf_feat_debugfs_create(struct brcmf_pub *drvr)
 diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.c
 index 35cbcea0ab..9b93cb0dca 100644
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.c
@@ -97,10 +412,25 @@ index 35cbcea0ab..9b93cb0dca 100644
  		return i;
  	}
 diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
-index ff47d48277..d29c52e537 100644
+index ff47d48277..1abfc6bd16 100644
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
-@@ -23,6 +23,7 @@
+@@ -11,18 +11,22 @@
+ #include <linux/types.h>
+ #include <linux/netdevice.h>
+ #include <linux/etherdevice.h>
++#include <linux/ieee80211.h>
++#include <net/ieee80211_radiotap.h>
+ 
+ #include <brcmu_utils.h>
+ #include <brcmu_wifi.h>
+ 
+ #include "core.h"
+ #include "debug.h"
++#include "feature.h"
+ #include "proto.h"
+ #include "msgbuf.h"
+ #include "commonring.h"
  #include "flowring.h"
  #include "bus.h"
  #include "tracepoint.h"
@@ -108,7 +438,7 @@ index ff47d48277..d29c52e537 100644
  
  
  #define MSGBUF_IOCTL_RESP_TIMEOUT		msecs_to_jiffies(2000)
-@@ -47,6 +48,8 @@
+@@ -47,6 +51,8 @@
  #define MSGBUF_TYPE_RX_CMPLT			0x12
  #define MSGBUF_TYPE_LPBK_DMAXFER		0x13
  #define MSGBUF_TYPE_LPBK_DMAXFER_CMPLT		0x14
@@ -117,7 +447,7 @@ index ff47d48277..d29c52e537 100644
  
  #define NR_TX_PKTIDS				2048
  #define NR_RX_PKTIDS				1024
-@@ -126,6 +129,20 @@ struct msgbuf_completion_hdr {
+@@ -126,6 +132,20 @@ struct msgbuf_completion_hdr {
  	__le16				flow_ring_id;
  };
  
@@ -138,7 +468,7 @@ index ff47d48277..d29c52e537 100644
  /* Data struct for the MSGBUF_TYPE_GEN_STATUS */
  struct msgbuf_gen_status {
  	struct msgbuf_common_hdr	msg;
-@@ -840,6 +857,9 @@ static int brcmf_msgbuf_tx_queue_data(struct brcmf_pub *drvr, int ifidx,
+@@ -840,6 +860,9 @@ static int brcmf_msgbuf_tx_queue_data(struct brcmf_pub *drvr, int ifidx,
  			return 0;
  		}
  	}
@@ -148,7 +478,231 @@ index ff47d48277..d29c52e537 100644
  	queue_count = brcmf_flowring_enqueue(flow, flowid, skb);
  	force = ((queue_count % BRCMF_MSGBUF_TRICKLE_TXWORKER_THRS) == 0);
  	brcmf_msgbuf_schedule_txdata(msgbuf, flowid, force);
-@@ -1362,6 +1382,12 @@ static void brcmf_msgbuf_process_msgtype(struct brcmf_msgbuf *msgbuf, void *buf)
+@@ -1172,6 +1195,210 @@ exit:
+ }
+ 
+ 
++/*
++ * Monitor frames of the Nexmon firmware (complements monitor_force and the
++ * idempotent monitor open).
++ *
++ * The Nexmon RX hook does not use a monitor send-up of the firmware. It
++ * pushes its own radiotap header in front of the received frame and gives
++ * the packet to wl->dev->chained->funcs->xmit, the ordinary path to the
++ * host. On this PCIe full-MAC firmware (BCM4375B1 18.41.117) the result is
++ * an RX completion like the one of a data frame: frame type 802.3, ifidx 0.
++ * Without help it ends up on the primary netdev, parsed as Ethernet.
++ *
++ * The packet the completion describes is not always usable either. This is
++ * what the posted buffer holds, offsets from its start:
++ *
++ *   80         written by the MAC: 0 or 2 pad bytes, the PLCP header, then
++ *              the complete frame including the FCS (frame at 86 or 88)
++ *   head..84   written by the firmware afterwards: the "head" of the
++ *              packet, which the firmware puts in front of what it takes
++ *              for the rest of the frame
++ *
++ * The head comes in two kinds, seen on 5 GHz and on 2.4 GHz respectively:
++ *
++ * a) head = 52: only the 32 bytes of the Nexmon radiotap header. Its it_len
++ *    of 34 or 36 skips to the frame. The packet is fine, without FCS.
++ *
++ * b) head < 52: the radiotap header, the PLCP header and a copy of the
++ *    first bytes of the frame, at most 60. Behind the head the frame does
++ *    not continue, it starts over, as the MAC has written all of it. And
++ *    the room in front is sized for an Ethernet header: the head of any
++ *    frame longer than 46 bytes would have to start in front of the
++ *    buffer. Those bytes are lost and data_offset is reported modulo 1024
++ *    (1010 for -14, which it is for every frame of 60 bytes and more).
++ *
++ * To cover both, take the frame the MAC wrote and only the radio
++ * information from the head. All sizes follow from the completion:
++ *
++ *   head      = data_offset, or data_offset - 1024 if that is -16..-1
++ *   frame end = data_len + head + 4   (a)
++ *               data_len + head + 8   (b)
++ *
++ * (data_len is the head plus what the firmware counts as the rest, which is
++ * everything from offset 88 on, minus the FCS; in (b) the hook trims 4 more
++ * bytes.)
++ */
++
++/* the part of the Nexmon radiotap header behind the TSFT field */
++struct brcmf_nexmon_rtap_body {
++	__le16 chan_freq;
++	__le16 chan_flags;
++	s8 dbm_antsignal;
++	s8 dbm_antnoise;
++	__le16 pad;
++	__le32 xchan_flags;
++	__le16 xchan_freq;
++	u8 xchan_channel;
++	u8 xchan_maxpower;
++} __packed;
++
++/*
++ * The header passed up. There is no timestamp, it is lost for most frames
++ * of kind (b); the FCS on the other hand is always there.
++ */
++struct brcmf_nexmon_rtap {
++	struct ieee80211_radiotap_header hdr;
++	u8 flags;
++	u8 pad;
++	__le16 chan_freq;
++	__le16 chan_flags;
++	s8 dbm_antsignal;
++	s8 dbm_antnoise;
++	__le32 xchan_flags;
++	__le16 xchan_freq;
++	u8 xchan_channel;
++	u8 xchan_maxpower;
++} __packed;
++
++/* XChannel, a radiotap field the kernel has no name for */
++#define BRCMF_NEXMON_RTAP_XCHANNEL	18
++#define BRCMF_NEXMON_RTAP_COMMON \
++	(BIT(IEEE80211_RADIOTAP_CHANNEL) | \
++	 BIT(IEEE80211_RADIOTAP_DBM_ANTSIGNAL) | \
++	 BIT(IEEE80211_RADIOTAP_DBM_ANTNOISE) | \
++	 BIT(BRCMF_NEXMON_RTAP_XCHANNEL))
++#define BRCMF_NEXMON_RTAP_PRESENT_IN \
++	(BRCMF_NEXMON_RTAP_COMMON | BIT(IEEE80211_RADIOTAP_TSFT))
++#define BRCMF_NEXMON_RTAP_PRESENT_OUT \
++	(BRCMF_NEXMON_RTAP_COMMON | BIT(IEEE80211_RADIOTAP_FLAGS))
++
++#define BRCMF_NEXMON_DOFF_WRAP		1024
++/* offsets in the head */
++#define BRCMF_NEXMON_HEAD_BODY		16
++#define BRCMF_NEXMON_HEAD_PLCP		32
++#define BRCMF_NEXMON_HEAD_FRAME		38
++/* offsets in the buffer */
++#define BRCMF_NEXMON_HEAD_END		84
++#define BRCMF_NEXMON_RAW_FRAME		86
++/* shortest 802.11 frame (ACK/CTS) with its FCS */
++#define BRCMF_NEXMON_MIN_FRAME		(10 + FCS_LEN)
++
++/*
++ * Returns true if the skb was a Nexmon monitor frame and has been consumed.
++ * Called with the skb as it came back from the firmware: skb->data is the
++ * start of the posted buffer, nothing pulled or trimmed yet.
++ *
++ * Nothing is done unless the firmware was found with monitor mode already
++ * on (mon_fw_preset, only Nexmon does that), radiotap frames are passed up
++ * unconverted (BRCMF_FEAT_MONITOR_FMT_RADIOTAP, monitor_force) and the
++ * monitor netdev is running. The firmware does not mark the frames, so on
++ * top of that they are recognised by content: the head carries the channel
++ * twice (CHANNEL and XCHANNEL) and both have to agree; then in (a) the
++ * fixed radiotap header has to be the one Nexmon writes, and in (b) the
++ * frame bytes of the head have to be found again where the MAC put them.
++ */
++static bool brcmf_msgbuf_nexmon_mon_rx(struct brcmf_pub *drvr,
++				       struct sk_buff *skb, u16 data_offset,
++				       u16 buflen)
++{
++	const struct ieee80211_radiotap_header *hdr;
++	struct brcmf_if *mon_if = drvr->mon_if;
++	int head, copy_len, raw_end, raw_start;
++	struct brcmf_nexmon_rtap_body body;
++	struct brcmf_nexmon_rtap *rtap;
++
++	if (!drvr->mon_fw_preset || !mon_if || !mon_if->ndev ||
++	    !netif_running(mon_if->ndev) ||
++	    !brcmf_feat_is_enabled(mon_if, BRCMF_FEAT_MONITOR_FMT_RADIOTAP))
++		return false;
++
++	head = data_offset;
++	if (head >= BRCMF_NEXMON_DOFF_WRAP - BRCMF_NEXMON_HEAD_BODY &&
++	    head < BRCMF_NEXMON_DOFF_WRAP)
++		head -= BRCMF_NEXMON_DOFF_WRAP;
++	if (head > BRCMF_NEXMON_HEAD_END - BRCMF_NEXMON_HEAD_PLCP)
++		return false;
++
++	memcpy(&body, skb->data + head + BRCMF_NEXMON_HEAD_BODY, sizeof(body));
++	if (!body.chan_freq || body.chan_freq != body.xchan_freq ||
++	    le16_to_cpu(body.chan_flags) !=
++	    (le32_to_cpu(body.xchan_flags) & 0xffff))
++		return false;
++
++	if (head == BRCMF_NEXMON_HEAD_END - BRCMF_NEXMON_HEAD_PLCP) {
++		/* (a) */
++		hdr = (const void *)(skb->data + head);
++		if (hdr->it_version ||
++		    le32_to_cpu(hdr->it_present) != BRCMF_NEXMON_RTAP_PRESENT_IN)
++			return false;
++
++		raw_start = head + le16_to_cpu(hdr->it_len);
++		raw_end = buflen + head + 4;
++		if (raw_start != BRCMF_NEXMON_RAW_FRAME &&
++		    raw_start != BRCMF_NEXMON_RAW_FRAME + 2)
++			return false;
++		if (raw_end - raw_start < BRCMF_NEXMON_MIN_FRAME ||
++		    raw_end > (int)skb->len)
++			return false;
++	} else {
++		/* (b) */
++		copy_len = BRCMF_NEXMON_HEAD_END -
++			   (head + BRCMF_NEXMON_HEAD_FRAME);
++		raw_end = buflen + head + 8;
++		if (copy_len < BRCMF_NEXMON_MIN_FRAME - FCS_LEN ||
++		    raw_end > (int)skb->len)
++			return false;
++
++		for (raw_start = BRCMF_NEXMON_RAW_FRAME; ; raw_start += 2) {
++			if (raw_start > BRCMF_NEXMON_RAW_FRAME + 2 ||
++			    raw_end - raw_start < BRCMF_NEXMON_MIN_FRAME)
++				return false;
++			if (!memcmp(skb->data + raw_start,
++				    skb->data + head + BRCMF_NEXMON_HEAD_FRAME,
++				    min(copy_len, raw_end - raw_start)))
++				break;
++		}
++	}
++
++	/*
++	 * Write the radiotap header directly in front of the frame, over the
++	 * end of the head, which is not needed any more.
++	 */
++	rtap = (struct brcmf_nexmon_rtap *)(skb->data + raw_start -
++					    sizeof(*rtap));
++	rtap->hdr.it_version = 0;
++	rtap->hdr.it_pad = 0;
++	rtap->hdr.it_len = cpu_to_le16(sizeof(*rtap));
++	rtap->hdr.it_present = cpu_to_le32(BRCMF_NEXMON_RTAP_PRESENT_OUT);
++	rtap->flags = IEEE80211_RADIOTAP_F_FCS;
++	rtap->pad = 0;
++	rtap->chan_freq = body.chan_freq;
++	rtap->chan_flags = body.chan_flags;
++	rtap->dbm_antsignal = body.dbm_antsignal;
++	rtap->dbm_antnoise = body.dbm_antnoise;
++	rtap->xchan_flags = body.xchan_flags;
++	rtap->xchan_freq = body.xchan_freq;
++	rtap->xchan_channel = body.xchan_channel;
++	rtap->xchan_maxpower = body.xchan_maxpower;
++
++	skb_trim(skb, raw_end);
++	skb_pull(skb, raw_start - sizeof(*rtap));
++
++	brcmf_netif_mon_rx(mon_if, skb);
++	return true;
++}
++
+ static void
+ brcmf_msgbuf_process_rx_complete(struct brcmf_msgbuf *msgbuf, void *buf)
+ {
+@@ -1197,6 +1424,12 @@ brcmf_msgbuf_process_rx_complete(struct brcmf_msgbuf *msgbuf, void *buf)
+ 	if (!skb)
+ 		return;
+ 
++	/* Nexmon monitor frames come flagged as 802.3 data, see above. */
++	if ((flags & BRCMF_MSGBUF_PKT_FLAGS_FRAME_MASK) !=
++	    BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_11 &&
++	    brcmf_msgbuf_nexmon_mon_rx(drvr, skb, data_offset, buflen))
++		return;
++
+ 	if (data_offset)
+ 		skb_pull(skb, data_offset);
+ 	else if (msgbuf->rx_dataoffset)
+@@ -1362,6 +1595,12 @@ static void brcmf_msgbuf_process_msgtype(struct brcmf_msgbuf *msgbuf, void *buf)
  		brcmf_dbg(MSGBUF, "MSGBUF_TYPE_RX_CMPLT\n");
  		brcmf_msgbuf_process_rx_complete(msgbuf, buf);
  		break;
@@ -161,7 +715,7 @@ index ff47d48277..d29c52e537 100644
  	default:
  		bphy_err(drvr, "Unsupported msgtype %d\n", msg->msgtype);
  		break;
-@@ -1401,6 +1427,44 @@ static void brcmf_msgbuf_process_rx(struct brcmf_msgbuf *msgbuf,
+@@ -1401,6 +1640,44 @@ again:
  }
  
  
@@ -229,7 +783,7 @@ index 6a849f4a94..707d309f09 100644
  
  #endif /* BRCMFMAC_MSGBUF_H */
 diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
-index e0ff122e17..d7e32960fe 100644
+index e0ff122e17..52ccb7398c 100644
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
 @@ -7,6 +7,7 @@
@@ -278,7 +832,7 @@ index e0ff122e17..d7e32960fe 100644
  
  #define BRCMF_PCIE_FLAGS_HTOD_SPLIT		0x4000
  #define BRCMF_PCIE_FLAGS_DTOH_SPLIT		0x8000
-@@ -235,6 +246,84 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
+@@ -235,6 +246,105 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
  #define BRCMF_SHARED_DMA_SCRATCH_ADDR_OFFSET	56
  #define BRCMF_SHARED_DMA_RINGUPD_LEN_OFFSET	64
  #define BRCMF_SHARED_DMA_RINGUPD_ADDR_OFFSET	68
@@ -350,7 +904,28 @@ index e0ff122e17..d7e32960fe 100644
 + * NetworkManager can reconnect before the next suspend.
 + */
 +#define BRCMF_PCIE_REPROBE_HOLD_MS	30000
++/*
++ * How long a system suspend waits (in the PM prepare phase) for a firmware
++ * setup that is still running before the suspend is refused with -EBUSY.
++ */
++#define BRCMF_PCIE_SETUP_WAIT_MS	10000
 +#define BRCMF_PCIE_SETUP_GRACE_MS	10000
++
++/*
++ * State of the asynchronous firmware setup, kept as one word so the PM
++ * callbacks get a consistent snapshot: two separate bools could be observed
++ * reordered on a weakly ordered CPU (seeing "not pending" but a stale "not
++ * done" right as the setup finishes, and then skipping the quiesce of a live
++ * device).  brcmf_pcie_setup_end() publishes it with smp_store_release() and
++ * the readers use smp_load_acquire(), so a reader that sees DONE also sees the
++ * rings and msgbuf the setup built.
++ */
++enum brcmf_pcie_setup_state {
++	BRCMF_PCIE_SETUP_NONE = 0,	/* not started (freshly allocated) */
++	BRCMF_PCIE_SETUP_PENDING,	/* fw load / brcmf_pcie_setup() in flight */
++	BRCMF_PCIE_SETUP_DONE,		/* finished and succeeded */
++	BRCMF_PCIE_SETUP_FAILED,	/* finished, failed, driver release pending */
++};
 +
 +/*
 + * pcie_warm_resume: how long to wait, after the host-ready doorbell, for the
@@ -363,7 +938,7 @@ index e0ff122e17..d7e32960fe 100644
  
  #define BRCMF_RING_H2D_RING_COUNT_OFFSET	0
  #define BRCMF_RING_D2H_RING_COUNT_OFFSET	1
-@@ -314,6 +403,11 @@ struct brcmf_pcie_shared_info {
+@@ -314,6 +424,11 @@ struct brcmf_pcie_shared_info {
  	dma_addr_t scratch_dmahandle;
  	void *ringupd;
  	dma_addr_t ringupd_dmahandle;
@@ -375,16 +950,17 @@ index e0ff122e17..d7e32960fe 100644
  	u8 version;
  };
  
-@@ -358,6 +452,8 @@ struct brcmf_pciedev_info {
+@@ -358,6 +473,9 @@ struct brcmf_pciedev_info {
  	struct brcmf_mp_device *settings;
  	struct brcmf_otp_params otp;
  	bool fwseed;
 +	bool d3_noack;
++	enum brcmf_pcie_setup_state setup_state;	/* async firmware setup */
 +	const u32 *ring_max_item;
  #ifdef DEBUG
  	u32 console_interval;
  	bool console_active;
-@@ -413,6 +509,15 @@ static const u32 brcmf_ring_max_item[BRCMF_NROF_COMMON_MSGRINGS] = {
+@@ -413,6 +531,15 @@ static const u32 brcmf_ring_max_item[BRCMF_NROF_COMMON_MSGRINGS] = {
  	BRCMF_D2H_MSGRING_RX_COMPLETE_MAX_ITEM
  };
  
@@ -400,7 +976,7 @@ index e0ff122e17..d7e32960fe 100644
  static const u32 brcmf_ring_itemsize_pre_v7[BRCMF_NROF_COMMON_MSGRINGS] = {
  	BRCMF_H2D_MSGRING_CONTROL_SUBMIT_ITEMSIZE,
  	BRCMF_H2D_MSGRING_RXPOST_SUBMIT_ITEMSIZE,
-@@ -466,6 +571,8 @@ brcmf_pcie_prepare_fw_request(struct brcmf_pciedev_info *devinfo);
+@@ -466,6 +593,8 @@ brcmf_pcie_prepare_fw_request(struct brcmf_pciedev_info *devinfo);
  static void
  brcmf_pcie_fwcon_timer(struct brcmf_pciedev_info *devinfo, bool active);
  static void brcmf_pcie_debugfs_create(struct device *dev);
@@ -409,7 +985,7 @@ index e0ff122e17..d7e32960fe 100644
  
  static u16
  brcmf_pcie_read_reg16(struct brcmf_pciedev_info *devinfo, u32 reg_offset)
-@@ -769,6 +876,14 @@ brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *devinfo, u32 htod_mb_data)
+@@ -769,6 +898,14 @@ brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *devinfo, u32 htod_mb_data)
  	u32 i;
  
  	shared = &devinfo->shared;
@@ -424,7 +1000,7 @@ index e0ff122e17..d7e32960fe 100644
  	addr = shared->htod_mb_data_addr;
  	cur_htod_mb_data = brcmf_pcie_read_tcm32(devinfo, addr);
  
-@@ -797,21 +912,9 @@ brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *devinfo, u32 htod_mb_data)
+@@ -797,21 +934,9 @@ brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *devinfo, u32 htod_mb_data)
  }
  
  
@@ -448,7 +1024,7 @@ index e0ff122e17..d7e32960fe 100644
  	brcmf_dbg(PCIE, "D2H_MB_DATA: 0x%04x\n", dtoh_mb_data);
  	if (dtoh_mb_data & BRCMF_D2H_DEV_DS_ENTER_REQ)  {
  		brcmf_dbg(PCIE, "D2H_MB_DATA: DEEP SLEEP REQ\n");
-@@ -826,12 +929,44 @@ static void brcmf_pcie_handle_mb_data(struct brcmf_pciedev_info *devinfo)
+@@ -826,12 +951,44 @@ static void brcmf_pcie_handle_mb_data(struct brcmf_pciedev_info *devinfo)
  		wake_up(&devinfo->mbdata_resp_wait);
  	}
  	if (dtoh_mb_data & BRCMF_D2H_DEV_FWHALT) {
@@ -494,7 +1070,7 @@ index e0ff122e17..d7e32960fe 100644
  static void brcmf_pcie_bus_console_init(struct brcmf_pciedev_info *devinfo)
  {
  	struct brcmf_pcie_shared_info *shared;
-@@ -1127,6 +1262,16 @@ brcmf_pcie_init_dmabuffer_for_device(struct brcmf_pciedev_info *devinfo,
+@@ -1127,6 +1284,16 @@ brcmf_pcie_init_dmabuffer_for_device(struct brcmf_pciedev_info *devinfo,
  }
  
  
@@ -511,7 +1087,7 @@ index e0ff122e17..d7e32960fe 100644
  static struct brcmf_pcie_ringbuf *
  brcmf_pcie_alloc_dma_and_ring(struct brcmf_pciedev_info *devinfo, u32 ring_id,
  			      u32 tcm_ring_phys_addr)
-@@ -1138,12 +1283,12 @@ brcmf_pcie_alloc_dma_and_ring(struct brcmf_pciedev_info *devinfo, u32 ring_id,
+@@ -1138,12 +1305,12 @@ brcmf_pcie_alloc_dma_and_ring(struct brcmf_pciedev_info *devinfo, u32 ring_id,
  	u32 addr;
  	const u32 *ring_itemsize_array;
  
@@ -528,7 +1104,7 @@ index e0ff122e17..d7e32960fe 100644
  	dma_buf = brcmf_pcie_init_dmabuffer_for_device(devinfo, size,
  			tcm_ring_phys_addr + BRCMF_RING_MEM_BASE_ADDR_OFFSET,
  			&dma_handle);
-@@ -1151,7 +1296,7 @@ brcmf_pcie_alloc_dma_and_ring(struct brcmf_pciedev_info *devinfo, u32 ring_id,
+@@ -1151,7 +1318,7 @@ brcmf_pcie_alloc_dma_and_ring(struct brcmf_pciedev_info *devinfo, u32 ring_id,
  		return NULL;
  
  	addr = tcm_ring_phys_addr + BRCMF_RING_MAX_ITEM_OFFSET;
@@ -537,7 +1113,7 @@ index e0ff122e17..d7e32960fe 100644
  	addr = tcm_ring_phys_addr + BRCMF_RING_LEN_ITEMS_OFFSET;
  	brcmf_pcie_write_tcm16(devinfo, addr, ring_itemsize_array[ring_id]);
  
-@@ -1161,7 +1306,7 @@ brcmf_pcie_alloc_dma_and_ring(struct brcmf_pciedev_info *devinfo, u32 ring_id,
+@@ -1161,7 +1328,7 @@ brcmf_pcie_alloc_dma_and_ring(struct brcmf_pciedev_info *devinfo, u32 ring_id,
  				  dma_handle);
  		return NULL;
  	}
@@ -546,7 +1122,7 @@ index e0ff122e17..d7e32960fe 100644
  				ring_itemsize_array[ring_id], dma_buf);
  	ring->dma_handle = dma_handle;
  	ring->devinfo = devinfo;
-@@ -1236,6 +1381,15 @@ static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *devinfo)
+@@ -1236,6 +1403,15 @@ static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *devinfo)
  
  	memcpy_fromio(&ringinfo, devinfo->tcm + devinfo->shared.ring_info_addr,
  		      sizeof(ringinfo));
@@ -562,7 +1138,7 @@ index e0ff122e17..d7e32960fe 100644
  	if (devinfo->shared.version >= 6) {
  		max_submissionrings = le16_to_cpu(ringinfo.max_submissionrings);
  		max_flowrings = le16_to_cpu(ringinfo.max_flowrings);
-@@ -1266,10 +1420,22 @@ static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *devinfo)
+@@ -1266,10 +1442,22 @@ static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *devinfo)
  		d2h_r_idx_ptr = le32_to_cpu(ringinfo.d2h_r_idx_ptr);
  		h2d_w_idx_ptr = le32_to_cpu(ringinfo.h2d_w_idx_ptr);
  		h2d_r_idx_ptr = le32_to_cpu(ringinfo.h2d_r_idx_ptr);
@@ -587,7 +1163,7 @@ index e0ff122e17..d7e32960fe 100644
  	} else {
  		memset(devinfo->idxbuf, 0, bufsz);
  		devinfo->idxbuf_sz = bufsz;
-@@ -1323,6 +1489,9 @@ static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *devinfo)
+@@ -1323,6 +1511,9 @@ static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *devinfo)
  		ring->r_idx_addr = h2d_r_idx_ptr;
  		ring->id = i;
  		devinfo->shared.commonrings[i] = ring;
@@ -597,7 +1173,7 @@ index e0ff122e17..d7e32960fe 100644
  
  		h2d_w_idx_ptr += idx_offset;
  		h2d_r_idx_ptr += idx_offset;
-@@ -1338,6 +1507,9 @@ static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *devinfo)
+@@ -1338,6 +1529,9 @@ static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *devinfo)
  		ring->r_idx_addr = d2h_r_idx_ptr;
  		ring->id = i;
  		devinfo->shared.commonrings[i] = ring;
@@ -607,7 +1183,7 @@ index e0ff122e17..d7e32960fe 100644
  
  		d2h_w_idx_ptr += idx_offset;
  		d2h_r_idx_ptr += idx_offset;
-@@ -1397,6 +1569,12 @@ brcmf_pcie_release_scratchbuffers(struct brcmf_pciedev_info *devinfo)
+@@ -1397,6 +1591,12 @@ brcmf_pcie_release_scratchbuffers(struct brcmf_pciedev_info *devinfo)
  				  devinfo->shared.ringupd_dmahandle);
  		devinfo->shared.ringupd = NULL;
  	}
@@ -620,7 +1196,7 @@ index e0ff122e17..d7e32960fe 100644
  }
  
  static int brcmf_pcie_init_scratchbuffers(struct brcmf_pciedev_info *devinfo)
-@@ -1422,6 +1600,14 @@ static int brcmf_pcie_init_scratchbuffers(struct brcmf_pciedev_info *devinfo)
+@@ -1422,6 +1622,14 @@ static int brcmf_pcie_init_scratchbuffers(struct brcmf_pciedev_info *devinfo)
  	       BRCMF_SHARED_DMA_SCRATCH_LEN_OFFSET;
  	brcmf_pcie_write_tcm32(devinfo, addr, BRCMF_DMA_D2H_SCRATCH_BUF_LEN);
  
@@ -635,7 +1211,7 @@ index e0ff122e17..d7e32960fe 100644
  	devinfo->shared.ringupd =
  		dma_alloc_coherent(&devinfo->pdev->dev,
  				   BRCMF_DMA_D2H_RINGUPD_BUF_LEN,
-@@ -1465,6 +1651,14 @@ static int brcmf_pcie_preinit(struct device *dev)
+@@ -1465,6 +1673,14 @@ static int brcmf_pcie_preinit(struct device *dev)
  
  	brcmf_pcie_intr_enable(buspub->devinfo);
  	brcmf_pcie_hostready(buspub->devinfo);
@@ -650,7 +1226,67 @@ index e0ff122e17..d7e32960fe 100644
  
  	return 0;
  }
-@@ -1631,7 +1825,8 @@ brcmf_pcie_init_share_ram_info(struct brcmf_pciedev_info *devinfo,
+@@ -1547,6 +1763,35 @@ static int brcmf_pcie_get_blob(struct device *dev, const struct firmware **fw,
+ 	return 0;
+ }
+ 
++/*
++ * The firmware is loaded asynchronously: brcmf_pcie_setup() runs from the
++ * firmware loader's (not freezable) work item, some time after the probe -
++ * or the re-probe of a resume - has returned.  Until it is done the device
++ * has no rings, no msgbuf, no mailbox wait queue, and the work item is busy
++ * writing the dongle RAM.  A system suspend that gets there first runs the
++ * PM callbacks on that half-built state, and puts the chip in D3 and the
++ * link down under the download.  Track the window so that the PM callbacks
++ * can wait for it or stay out of it.
++ */
++static DECLARE_WAIT_QUEUE_HEAD(brcmf_pcie_setup_wq);
++
++static void brcmf_pcie_setup_begin(struct brcmf_pciedev_info *devinfo)
++{
++	WRITE_ONCE(devinfo->setup_state, BRCMF_PCIE_SETUP_PENDING);
++}
++
++static void brcmf_pcie_setup_end(struct brcmf_pciedev_info *devinfo, bool ok)
++{
++	/*
++	 * Release: a reader (a PM callback) that sees DONE/FAILED also sees
++	 * everything the setup wrote before this, in particular the rings and
++	 * msgbuf, so brcmf_pcie_pm_enter_D3() never quiesces a half-built device.
++	 */
++	smp_store_release(&devinfo->setup_state,
++			  ok ? BRCMF_PCIE_SETUP_DONE : BRCMF_PCIE_SETUP_FAILED);
++	wake_up_all(&brcmf_pcie_setup_wq);
++}
++
+ static int brcmf_pcie_reset(struct device *dev)
+ {
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+@@ -1555,6 +1800,7 @@ static int brcmf_pcie_reset(struct device *dev)
+ 	struct brcmf_fw_request *fwreq;
+ 	int err;
+ 
++	brcmf_pcie_setup_begin(devinfo);
+ 	brcmf_pcie_intr_disable(devinfo);
+ 
+ 	brcmf_pcie_bus_console_read(devinfo, true);
+@@ -1569,6 +1815,7 @@ static int brcmf_pcie_reset(struct device *dev)
+ 	fwreq = brcmf_pcie_prepare_fw_request(devinfo);
+ 	if (!fwreq) {
+ 		dev_err(dev, "Failed to prepare FW request\n");
++		brcmf_pcie_setup_end(devinfo, false);
+ 		return -ENOMEM;
+ 	}
+ 
+@@ -1576,6 +1823,7 @@ static int brcmf_pcie_reset(struct device *dev)
+ 	if (err) {
+ 		dev_err(dev, "Failed to prepare FW request\n");
+ 		kfree(fwreq);
++		brcmf_pcie_setup_end(devinfo, false);
+ 	}
+ 
+ 	return err;
+@@ -1631,7 +1879,8 @@ brcmf_pcie_init_share_ram_info(struct brcmf_pciedev_info *devinfo,
  
  	shared->flags = brcmf_pcie_read_tcm32(devinfo, sharedram_addr);
  	shared->version = (u8)(shared->flags & BRCMF_PCIE_SHARED_VERSION_MASK);
@@ -660,7 +1296,7 @@ index e0ff122e17..d7e32960fe 100644
  	if ((shared->version > BRCMF_PCIE_MAX_SHARED_VERSION) ||
  	    (shared->version < BRCMF_PCIE_MIN_SHARED_VERSION)) {
  		brcmf_err(bus, "Unsupported PCIE version %d\n",
-@@ -1647,6 +1842,64 @@ brcmf_pcie_init_share_ram_info(struct brcmf_pciedev_info *devinfo,
+@@ -1647,6 +1896,64 @@ brcmf_pcie_init_share_ram_info(struct brcmf_pciedev_info *devinfo,
  			devinfo->dma_idx_sz = sizeof(u32);
  	}
  
@@ -725,7 +1361,7 @@ index e0ff122e17..d7e32960fe 100644
  	addr = sharedram_addr + BRCMF_SHARED_MAX_RXBUFPOST_OFFSET;
  	shared->max_rxbufpost = brcmf_pcie_read_tcm16(devinfo, addr);
  	if (shared->max_rxbufpost == 0)
-@@ -1698,80 +1951,110 @@ static int brcmf_pcie_download_fw_nvram(struct brcmf_pciedev_info *devinfo,
+@@ -1698,80 +2005,110 @@ static int brcmf_pcie_download_fw_nvram(struct brcmf_pciedev_info *devinfo,
  	u32 sharedram_addr;
  	u32 sharedram_addr_written;
  	u32 loop_counter;
@@ -777,11 +1413,21 @@ index e0ff122e17..d7e32960fe 100644
 +		err = brcmf_pcie_enter_download_state(devinfo);
 +		if (err)
 +			break;
-+
+ 
+-		if (devinfo->fwseed) {
+-			size_t rand_len = BRCMF_RANDOM_SEED_LENGTH;
+-			struct brcmf_random_seed_footer footer = {
+-				.length = cpu_to_le32(rand_len),
+-				.magic = cpu_to_le32(BRCMF_RANDOM_SEED_MAGIC),
+-			};
 +		brcmf_dbg(PCIE, "Download FW %s\n", devinfo->fw_name);
 +		memcpy_toio(devinfo->tcm + devinfo->ci->rambase,
 +			    (void *)fw->data, fw->size);
-+
+ 
+-			/* Some chips/firmwares expect a buffer of random
+-			 * data to be present before NVRAM
+-			 */
+-			brcmf_dbg(PCIE, "Download random seed\n");
 +		/* reset last 4 bytes of RAM address. to be used for shared
 +		 * area. This identifies when FW is running
 +		 */
@@ -818,12 +1464,9 @@ index e0ff122e17..d7e32960fe 100644
 +				  devinfo->nvram_name);
 +		}
  
--		if (devinfo->fwseed) {
--			size_t rand_len = BRCMF_RANDOM_SEED_LENGTH;
--			struct brcmf_random_seed_footer footer = {
--				.length = cpu_to_le32(rand_len),
--				.magic = cpu_to_le32(BRCMF_RANDOM_SEED_MAGIC),
--			};
+-			address -= sizeof(footer);
+-			memcpy_toio(devinfo->tcm + address, &footer,
+-				    sizeof(footer));
 +		sharedram_addr_written = brcmf_pcie_read_ram32(devinfo,
 +							       devinfo->ci->ramsize -
 +							       4);
@@ -832,10 +1475,8 @@ index e0ff122e17..d7e32960fe 100644
 +		if (err)
 +			break;
  
--			/* Some chips/firmwares expect a buffer of random
--			 * data to be present before NVRAM
--			 */
--			brcmf_dbg(PCIE, "Download random seed\n");
+-			address -= rand_len;
+-			brcmf_pcie_provide_random_bytes(devinfo, address);
 +		brcmf_dbg(PCIE, "Wait for FW init\n");
 +		sharedram_addr = sharedram_addr_written;
 +		loop_counter = BRCMF_PCIE_FW_UP_TIMEOUT / 50;
@@ -846,15 +1487,10 @@ index e0ff122e17..d7e32960fe 100644
 +							       4);
 +			loop_counter--;
 +		}
- 
--			address -= sizeof(footer);
--			memcpy_toio(devinfo->tcm + address, &footer,
--				    sizeof(footer));
++
 +		if (sharedram_addr != sharedram_addr_written)
 +			break;		/* FW is up */
- 
--			address -= rand_len;
--			brcmf_pcie_provide_random_bytes(devinfo, address);
++
 +		err = -ENODEV;
 +		if (attempt >= BRCMF_PCIE_FW_UP_RETRIES) {
 +			brcmf_err(bus, "FW failed to initialize\n");
@@ -893,7 +1529,7 @@ index e0ff122e17..d7e32960fe 100644
  	if (sharedram_addr < devinfo->ci->rambase ||
  	    sharedram_addr >= devinfo->ci->rambase + devinfo->ci->ramsize) {
  		brcmf_err(bus, "Invalid shared RAM address 0x%08x\n",
-@@ -2136,6 +2419,54 @@ static int brcmf_pcie_read_otp(struct brcmf_pciedev_info *devinfo)
+@@ -2136,6 +2473,54 @@ static int brcmf_pcie_read_otp(struct brcmf_pciedev_info *devinfo)
  #define BRCMF_PCIE_FW_CLM	2
  #define BRCMF_PCIE_FW_TXCAP	3
  
@@ -948,11 +1584,12 @@ index e0ff122e17..d7e32960fe 100644
  static void brcmf_pcie_setup(struct device *dev, int ret,
  			     struct brcmf_fw_request *fwreq)
  {
-@@ -2224,10 +2555,12 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
+@@ -2224,13 +2609,21 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
  	brcmf_pcie_bus_console_read(devinfo, false);
  
  	brcmf_pcie_fwcon_timer(devinfo, true);
 +	brcmf_pcie_setup_release(BRCMF_PCIE_SETUP_GRACE_MS);	/* let NetworkManager reconnect */
++	brcmf_pcie_setup_end(devinfo, true);
  
  	return;
  
@@ -961,7 +1598,15 @@ index e0ff122e17..d7e32960fe 100644
  	brcmf_err(bus, "Dongle setup failed\n");
  	brcmf_pcie_bus_console_read(devinfo, true);
  	brcmf_fw_crashed(dev);
-@@ -2479,6 +2812,15 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
++	/*
++	 * Before the release: a suspend waiting in brcmf_pcie_pm_prepare()
++	 * holds the device lock that device_release_driver() takes.
++	 */
++	brcmf_pcie_setup_end(devinfo, false);
+ 	device_release_driver(dev);
+ }
+ 
+@@ -2479,6 +2872,15 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
  		devinfo->reginfo = &brcmf_reginfo_64;
  	else
  		devinfo->reginfo = &brcmf_reginfo_default;
@@ -977,7 +1622,60 @@ index e0ff122e17..d7e32960fe 100644
  
  	pcie_bus_dev = kzalloc_obj(*pcie_bus_dev);
  	if (pcie_bus_dev == NULL) {
-@@ -2640,6 +2982,7 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+@@ -2554,6 +2956,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 		goto fail_brcmf;
+ 	}
+ 
++	brcmf_pcie_setup_begin(devinfo);
+ 	ret = brcmf_fw_get_firmwares(bus->dev, fwreq, brcmf_pcie_setup);
+ 	if (ret < 0) {
+ 		kfree(fwreq);
+@@ -2633,32 +3036,89 @@ brcmf_pcie_remove(struct pci_dev *pdev)
+ #ifdef CONFIG_PM
+ 
+ 
++/*
++ * A suspend can be requested while the firmware setup of a probe, of a
++ * resume re-probe or of a bus reset is still running: the wakeup source
++ * held for it only stops autosleep and wakeup_count based suspends, not a
++ * plain write to /sys/power/state (systemctl suspend).  Wait for the setup
++ * here, in the prepare phase: no device is suspended yet (the firmware
++ * files can still be read) and the device lock held by the PM core keeps
++ * the driver bound, so devinfo stays valid.  Never fails: a setup that is
++ * still running after the wait makes brcmf_pcie_pm_enter_D3() refuse the
++ * suspend.
++ */
++static int brcmf_pcie_pm_prepare(struct device *dev)
++{
++	struct brcmf_bus *bus = dev_get_drvdata(dev);
++	struct brcmf_pciedev_info *devinfo;
++	enum brcmf_pcie_setup_state state;
++	unsigned long t0 = jiffies;
++
++	if (!bus)
++		return 0;
++	devinfo = bus->bus_priv.pcie->devinfo;
++	if (smp_load_acquire(&devinfo->setup_state) != BRCMF_PCIE_SETUP_PENDING)
++		return 0;
++
++	dev_info(dev, "suspend during the firmware setup, waiting for it\n");
++	wait_event_timeout(brcmf_pcie_setup_wq,
++			   smp_load_acquire(&devinfo->setup_state) !=
++				BRCMF_PCIE_SETUP_PENDING,
++			   msecs_to_jiffies(BRCMF_PCIE_SETUP_WAIT_MS));
++	state = smp_load_acquire(&devinfo->setup_state);
++	dev_info(dev, "firmware setup %s after %u ms\n",
++		 state == BRCMF_PCIE_SETUP_PENDING ? "still running" :
++		 state == BRCMF_PCIE_SETUP_DONE ? "done" : "failed",
++		 jiffies_to_msecs(jiffies - t0));
++	return 0;
++}
++
+ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ {
+ 	struct brcmf_pciedev_info *devinfo;
++	enum brcmf_pcie_setup_state state;
+ 	struct brcmf_bus *bus;
  
  	brcmf_dbg(PCIE, "Enter\n");
  
@@ -985,7 +1683,19 @@ index e0ff122e17..d7e32960fe 100644
  	bus = dev_get_drvdata(dev);
  	devinfo = bus->bus_priv.pcie->devinfo;
  
-@@ -2647,18 +2990,24 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
++	state = smp_load_acquire(&devinfo->setup_state);
++	if (state == BRCMF_PCIE_SETUP_PENDING) {
++		/* nothing here may touch the half-built device: abort the suspend */
++		dev_warn(dev, "firmware setup still running, refusing to suspend\n");
++		return -EBUSY;
++	}
++	if (state != BRCMF_PCIE_SETUP_DONE) {
++		/* setup failed/not started, release pending: nothing to quiesce */
++		dev_info(dev, "suspend without a set up device, nothing to do\n");
++		return 0;
++	}
++
+ 	brcmf_pcie_fwcon_timer(devinfo, false);
  	brcmf_bus_change_state(bus, BRCMF_BUS_DOWN);
  
  	devinfo->mbdata_completed = false;
@@ -1018,7 +1728,7 @@ index e0ff122e17..d7e32960fe 100644
  	}
  
  	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
-@@ -2667,11 +3016,81 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+@@ -2667,11 +3127,81 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
  }
  
  
@@ -1100,12 +1810,20 @@ index e0ff122e17..d7e32960fe 100644
  	int err;
  
  	brcmf_dbg(PCIE, "Enter\n");
-@@ -2680,10 +3099,74 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+@@ -2680,10 +3210,82 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
  	devinfo = bus->bus_priv.pcie->devinfo;
  	brcmf_dbg(PCIE, "Enter, dev=%p, bus=%p\n", dev, bus);
  
 -	/* Check if device is still up and running, if so we are ready */
 -	if (brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->intmask) != 0) {
++	/*
++	 * Not suspended by brcmf_pcie_pm_enter_D3() (failed setup, release
++	 * pending) or a setup is running (bus reset): no re-probe on top of
++	 * that.
++	 */
++	if (smp_load_acquire(&devinfo->setup_state) != BRCMF_PCIE_SETUP_DONE)
++		return 0;
++
 +	if (devinfo->d3_noack) {
 +		brcmf_dbg(PCIE, "D3 was not acked, re-probing\n");
 +		devinfo->d3_noack = false;
@@ -1178,7 +1896,7 @@ index e0ff122e17..d7e32960fe 100644
  			goto cleanup;
  		brcmf_dbg(PCIE, "Hot resume, continue....\n");
  		devinfo->state = BRCMFMAC_PCIE_STATE_UP;
-@@ -2696,6 +3179,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+@@ -2696,6 +3298,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
  	}
  
  cleanup:
@@ -1186,7 +1904,15 @@ index e0ff122e17..d7e32960fe 100644
  	brcmf_chip_detach(devinfo->ci);
  	devinfo->ci = NULL;
  	pdev = devinfo->pdev;
-@@ -2761,6 +3245,9 @@ static const struct pci_device_id brcmf_pcie_devid_table[] = {
+@@ -2710,6 +3313,7 @@ cleanup:
+ 
+ 
+ static const struct dev_pm_ops brcmf_pciedrvr_pm = {
++	.prepare = brcmf_pcie_pm_prepare,
+ 	.suspend = brcmf_pcie_pm_enter_D3,
+ 	.resume = brcmf_pcie_pm_leave_D3,
+ 	.freeze = brcmf_pcie_pm_enter_D3,
+@@ -2761,6 +3365,9 @@ static const struct pci_device_id brcmf_pcie_devid_table[] = {
  	BRCMF_PCIE_DEVICE(BRCM_PCIE_4366_5G_DEVICE_ID, BCA),
  	BRCMF_PCIE_DEVICE(BRCM_PCIE_4371_DEVICE_ID, WCC),
  	BRCMF_PCIE_DEVICE(BRCM_PCIE_43596_DEVICE_ID, CYW),

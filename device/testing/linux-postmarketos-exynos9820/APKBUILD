@@ -5,7 +5,7 @@
 maintainer="chiffa <chiffathefoxx@gmail.com>"
 pkgname=linux-postmarketos-exynos9820
 pkgver=7.4_rc3
-pkgrel=26
+pkgrel=36
 pkgdesc="Close-to-mainline kernel for Samsung Exynos 9820 devices"
 url="https://kernel.org"
 arch="aarch64"
@@ -124,6 +124,7 @@ source="
 	0040-gpiolib-shared-don-t-proxy-the-Exynos9820-USB-DP-lan.patch
 	0041-arm64-dts-exynos-add-Samsung-Galaxy-S10-S10-beyond1l.patch
 	0042-arm64-dts-exynos9820-reserve-the-rest-of-the-debug-snapsh.patch
+	0043-drm-exynos-dp-probe-CEC-tunnelling-capability.patch
 "
 options="
 	!check
@@ -163,7 +164,7 @@ package() {
 
 sha512sums="
 12551f560ed8dbc530126399717238f070175e5dbab356e8b68cf9379493a284c843192b3fc9d96decbc7bf411ee027aae2b30851605507655517c04bb97403f  linux-7.4-rc3.tar.gz
-475c12208f4288ba6a7f27788013c84a504dbfe87834a3c3867a412ca7491573535eb5e6d3ccf5d2110ae89cdf2626b7da5cd2c8fe0da3c5511c6373b2238df8  config-postmarketos-exynos9820.aarch64
+6497b4da24070878d26ddc022fa086f8c3f285f1fb212506a68bc49d424a6197d3950f94aa13c368cd3b618fabf2512824c204a95846d336ee78c4be68c94d41  config-postmarketos-exynos9820.aarch64
 348c6e3f311096299cfbc36074fd278b3a54cff350c873c4887e8d6dd6d468ae24feb58429c7e789b730738065efe91c61256d1f1a8a9591bac512f06076aff2  0000-fork-001-clk-samsung-exynos-add-pll_1018x-and-pll_0817x.patch
 a12db57da94d6b32ba4d8681f6af74ee807f16a63bd95f442e6189ec4e4fc4097f35083a885dd2911e65bc61317958840d4bfe174ea437e246359cbec872316f  0000-fork-002-clk-add-exynos9820-clock-driver.patch
 3d0e765fe65b1e63a45cd107b56df2ea0bdc6903061d89f275d180c7d3d57380c7a2e72ae94d207bfbc952a656f201b3a41add43e056cc57120434f413201ef5  0000-fork-003-ufs-exynos-exynos9820-phy-and-ufs-driver.patch
@@ -239,7 +240,7 @@ a3815f0fe3c7b1553153fdc1d43e36ace29a62ae1640179fbc3ade7c796287e299c3ebdf87dabc3a
 3c88fd74e1c44ce535bb87ffd8d3c4a55f30cdb9f8caa461c64131b5efe102141108700fd7d453944afffbd9964db80cab1242392cb3b9c0bd48000e928e0499  0027-i2c-exynos5-drop-stale-FIFO-data-clean-reset-length-.patch
 65ad3ea29d8dbfcc2d39272a615a9f838f5b35f4f3f496f9041d648ba6847300ee51e32d6745a7e507378497cf3d4d437cef135b6018870d052e4bcb5d61e7b2  0028-scsi-ufs-exynos-full-host-re-init-after-a-sleep-that.patch
 657af512fc7a47749ea9c9716a56f8ab16a57576537e868236292a2fbd8c38b7efbed49fa2226d40ef44da654b13472ce33180d7b3b4251633ebd780777b1fd3  0029-soc-samsung-add-Exynos9820-suspend-to-RAM-driver.patch
-317d00b70fb55037927ece015111cd5100330c8247560bdc737c1d09b6936f32f7e42710ad2156315e4af44c4f32503aac4cc73adde72bbd94a9f9939d0d5b55  0030-wifi-brcmfmac-BCM4375-PCIe-support-IPC-rev-7-fixes-l.patch
+574ef3c62a1e7b157e60c395929e9072e53e4c79b5b53489ddab9280732013ebd46102036141f2bf2a5fa52c587421598128499d299030bb24fcd81ab2525fc7  0030-wifi-brcmfmac-BCM4375-PCIe-support-IPC-rev-7-fixes-l.patch
 b6392ebff5b410119e2927155d19faa7714ce42fc81feb7cce7f09b0fd0db89e223953c80c66f3272e1e43cb8ddf91958704d16b2024ba690be3cba71ad89381  0031-mmc-queue-clear-MQRQ_XFER_SINGLE_BLOCK-for-new-reque.patch
 3a852297cdf1c65c80ab7a3ddb918b7a4322b4fe82adddf3e78649628c251350628a01aae0e4ce6b7392a09bde3293dacb8ab4d25e5b0e96d3075dfc574e5907  0032-misc-add-Broadcom-BCM4775x-GNSS-sensor-hub-driver.patch
 aa1cdd4401e7e19cfbc8df247965904382b217481c3db6de43379b9f80290e4f12ea4873676df61f46ea3e4004de04ff446f064f89e4484312dccb2059e11ae4  0033-nfc-s3fwrn5-S3NRN82-no-firmware-update-vdd-supply-cl.patch
@@ -252,4 +253,5 @@ c0016aec4c793287a26a6aec1aafe8302ef0b1318916c2e92a9a9ebb9872fc110cae10708cbcc0c3
 86fab3e275236bd9c8287928f87ae397b95cdf92270b836a5706ad3d7a2e0ff9f1dab7dafc3ac99be40066cb6ed51d3121a601d081a1d5f0b09b016c70775656  0040-gpiolib-shared-don-t-proxy-the-Exynos9820-USB-DP-lan.patch
 2154d28ef4c085fcebb5b506dc7578621efce3a4b4370250c47a753e480eec74983e5212c8b67f20fe1144c68e89f49076038293a651ddfa0c3bdd3e994d7f3a  0041-arm64-dts-exynos-add-Samsung-Galaxy-S10-S10-beyond1l.patch
 d5d3cde8c4fb1b1d103a5eb515647710bfe2dc717980db0a3eb2b4d8ad4abea5ed1f4f09d746cab4b2e78e2fb90a4ea1851aa20aad69a1767007f31b0edf6a2f  0042-arm64-dts-exynos9820-reserve-the-rest-of-the-debug-snapsh.patch
+5cdf5aca1576f2319aa50cfdd3143170279abd5b502ca756fb47b7412dfabcb5562037dae28d3ff44514e1ad66d319738ae2028ddcefc84bdc79a4bf819a210a  0043-drm-exynos-dp-probe-CEC-tunnelling-capability.patch
 "

@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StachowiakDawid <dawidos234@gmail.com>
+Date: Thu, 10 Dec 2026 18:40:00 +0100
+Subject: [PATCH] drm/exynos: probe DP-AUX CEC tunnelling capability (diagnostic)
+
+When a DisplayPort sink connects, read the CEC-tunnelling-over-AUX
+capability register (DPCD 0x3000) and log it. This tells us whether the
+attached USB-C->HDMI adapter can bridge HDMI-CEC at all, before wiring up
+the drm_dp_cec helpers. Diagnostic only; no behaviour change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: StachowiakDawid <dawidos234@gmail.com>
+---
+ drivers/gpu/drm/exynos/exynos9820_dp.c | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/drivers/gpu/drm/exynos/exynos9820_dp.c b/drivers/gpu/drm/exynos/exynos9820_dp.c
+index 41f6ec9a5d..6c5d11ebda 100644
+--- a/drivers/gpu/drm/exynos/exynos9820_dp.c
++++ b/drivers/gpu/drm/exynos/exynos9820_dp.c
+@@ -845,6 +845,26 @@ static void exynos_dp_hpd_work(struct work_struct *work)
+ 		 drm_dp_max_link_rate(dp->dpcd) / 100,
+ 		 drm_dp_max_lane_count(dp->dpcd),
+ 		 dp->flip ? "CC2" : "CC1");
++
++	/* Diagnostic: does the sink / USB-C->HDMI adapter advertise CEC
++	 * tunnelling over the DP AUX channel (DPCD 0x3000)? HDMI-CEC can
++	 * only work through the adapter if this is set. No behaviour change. */
++	{
++		u8 cec_cap[2] = { 0, 0 };
++		int cret = drm_dp_dpcd_read_data(&dp->aux,
++					 DP_CEC_TUNNELING_CAPABILITY,
++					 cec_cap, sizeof(cec_cap));
++
++		if (cret < 0)
++			dev_info(dp->dev, "CEC: DPCD 0x3000 read failed: %d (no CEC tunnelling)\n",
++				cret);
++		else
++			dev_info(dp->dev, "CEC: DPCD 0x3000=%02x 0x3001=%02x: tunnelling %s, snooping %s\n",
++				cec_cap[0], cec_cap[1],
++				(cec_cap[0] & DP_CEC_TUNNELING_CAPABLE) ? "YES" : "no",
++				(cec_cap[0] & DP_CEC_SNOOPING_CAPABLE) ? "yes" : "no");
++	}
++
+ 	exynos_dp_report(dp, true);
+ }
+ 
