@@ -1,0 +1,6 @@
+# beyond2lte: never run the Plasma Mobile first-start wizard. Its cellular
+# page re-activated the mobile data connection in a loop (864 times in 75 s),
+# which left plasmashell spinning on connections that no longer existed.
+# The APN comes from the mobile-broadband-provider-info database instead.
+[InitialStart]
+wizardRun=true

@@ -6,7 +6,7 @@ maintainer="StachowiakDawid <dawidos234@gmail.com>"
 pkgname=device-samsung-beyond2lte
 pkgdesc="Samsung Galaxy S10+"
 pkgver=3
-pkgrel=55
+pkgrel=56
 url="https://postmarketos.org"
 arch="aarch64"
 license="MIT"
@@ -47,6 +47,7 @@ source="
 	52-beyond2lte-power.conf
 	50-beyond2lte-power.conf
 	beyond2lte-wwan-noipv6
+	plasmamobilerc
 	modprobe.conf
 	beyond2lte-usbc.conf
 	usb-gadget-reconnect.sh
@@ -157,6 +158,9 @@ package() {
 		"$pkgdir"/usr/lib/systemd/resolved.conf.d/50-beyond2lte-power.conf
 	install -Dm755 beyond2lte-wwan-noipv6 \
 		"$pkgdir"/etc/NetworkManager/dispatcher.d/90-beyond2lte-wwan-noipv6
+
+	# Plasma Mobile: skip the first-start wizard (its cellular page loops)
+	install -Dm644 plasmamobilerc -t "$pkgdir"/etc/xdg
 
 	# charging policy (enabled, 60-80 % window for 24/7 plugged use)
 	install -Dm755 beyond2lte-charge "$pkgdir"/usr/libexec/beyond2lte-charge
@@ -311,6 +315,7 @@ e533b0c7c583a611e88ff7f6a8df01e832f1803d9e02dc856980d73d6b3e7fa2dcd06fec75eeec94
 f8366ba0eec59c55cffe785d12c9555ac15e651f2da212c055e011ffba129007b3ff31c0b38661bdc0b14c4a8e8e82bfb4179a6f8af106183910d3752db50f01  52-beyond2lte-power.conf
 2ea0c0bfc405d9ceb716c67ea17e2e1f08bc4a1574a9a11e72e4d2eeb4560ea821fe03d9df127dda86b0d7a1f7c7e990b57f7383f9c5955f7f1aaf3ce7581511  50-beyond2lte-power.conf
 1ce3f59d13c0bc64fea7b5abdf75492d2bc53c4279e980406d00b47da51209c61028941fe4e28dfb57abdca85f9f0f925096be673f8587502628354422595440  beyond2lte-wwan-noipv6
+1f076bf9b9460074259454381f19d2a9f18ea53b41356a1a2ed36708e4aff76fd0ff7ec06d19076938f4a22609d08ca0e4147f88bfdf2835911c04035acc6505  plasmamobilerc
 814a72e9c7654e3fe628b4dda94538fcc69f619b6aa04f9bf943ab11ada187670d3cfc7368c033d8aecedbc175b55e6986f144ff9769b032f1f60e023593d366  modprobe.conf
 d64f4faefb7320fb03da378993815423f9b76fc3939b47a95f7b48d0647d0f9e0f86dc5558bfbf51846255e127a1f07c268632438bb20c0b6b4dacdfb8fa3262  beyond2lte-usbc.conf
 fdca8ba7b7994b09f5fd9e23b8c3b425bb78318bc1c0a9b8dc0dac33e92c146f2c55c9c53fb1126f1ec5d330ac3fb9a94dc245cd0ab53ec9e20f6485f05fc1e2  usb-gadget-reconnect.sh
