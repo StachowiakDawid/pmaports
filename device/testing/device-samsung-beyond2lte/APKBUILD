@@ -6,7 +6,7 @@ maintainer="StachowiakDawid <dawidos234@gmail.com>"
 pkgname=device-samsung-beyond2lte
 pkgdesc="Samsung Galaxy S10+"
 pkgver=3
-pkgrel=54
+pkgrel=55
 url="https://postmarketos.org"
 arch="aarch64"
 license="MIT"
@@ -44,6 +44,9 @@ source="
 	beyond2lte-waydroid-route.service
 	kernel-cmdline.conf
 	51-wifi-powersave.conf
+	52-beyond2lte-power.conf
+	50-beyond2lte-power.conf
+	beyond2lte-wwan-noipv6
 	modprobe.conf
 	beyond2lte-usbc.conf
 	usb-gadget-reconnect.sh
@@ -145,6 +148,15 @@ package() {
 	install -Dm755 beyond2lte-usbc-sleep -t "$pkgdir"/usr/libexec
 	install -Dm644 50-wifi-permanent-mac.conf -t "$pkgdir"/usr/lib/NetworkManager/conf.d
 	install -Dm644 51-wifi-powersave.conf -t "$pkgdir"/usr/lib/NetworkManager/conf.d
+
+	# modem dark-wake mitigation (power finding #5, docs/power/): stop the
+	# connectivity-check HTTP probe, LLMNR probes, and data-link IPv6 chatter
+	# that wake the CP in idle. See each file's header.
+	install -Dm644 52-beyond2lte-power.conf -t "$pkgdir"/usr/lib/NetworkManager/conf.d
+	install -Dm644 50-beyond2lte-power.conf \
+		"$pkgdir"/usr/lib/systemd/resolved.conf.d/50-beyond2lte-power.conf
+	install -Dm755 beyond2lte-wwan-noipv6 \
+		"$pkgdir"/etc/NetworkManager/dispatcher.d/90-beyond2lte-wwan-noipv6
 
 	# charging policy (enabled, 60-80 % window for 24/7 plugged use)
 	install -Dm755 beyond2lte-charge "$pkgdir"/usr/libexec/beyond2lte-charge
@@ -296,6 +308,9 @@ efd14d0f82f991f793f1ac4459520e6efb515d8ed59cb5862dcb974e077aff0bb5aa7a18c9247230
 795eccbac82314329bc998d1380fee2b803dffe73465d70a251a8121330aecb99c3c55cc529229a16a3ae645c585af61802d1bc9479325fed97eb929fc78e200  beyond2lte-waydroid-route.service
 e533b0c7c583a611e88ff7f6a8df01e832f1803d9e02dc856980d73d6b3e7fa2dcd06fec75eeec94e084ebbfddfeae094db0fc42c6e4b6a49102ed8deace3255  kernel-cmdline.conf
 7670a41341807fa65c096661ac7324642a164b57fb14d16d15344f8a7e13f6df224d9229806c5e04ee4e301d02a5814ff2a9145d4b4c22123ef9ff42c59f75f8  51-wifi-powersave.conf
+f8366ba0eec59c55cffe785d12c9555ac15e651f2da212c055e011ffba129007b3ff31c0b38661bdc0b14c4a8e8e82bfb4179a6f8af106183910d3752db50f01  52-beyond2lte-power.conf
+2ea0c0bfc405d9ceb716c67ea17e2e1f08bc4a1574a9a11e72e4d2eeb4560ea821fe03d9df127dda86b0d7a1f7c7e990b57f7383f9c5955f7f1aaf3ce7581511  50-beyond2lte-power.conf
+1ce3f59d13c0bc64fea7b5abdf75492d2bc53c4279e980406d00b47da51209c61028941fe4e28dfb57abdca85f9f0f925096be673f8587502628354422595440  beyond2lte-wwan-noipv6
 814a72e9c7654e3fe628b4dda94538fcc69f619b6aa04f9bf943ab11ada187670d3cfc7368c033d8aecedbc175b55e6986f144ff9769b032f1f60e023593d366  modprobe.conf
 d64f4faefb7320fb03da378993815423f9b76fc3939b47a95f7b48d0647d0f9e0f86dc5558bfbf51846255e127a1f07c268632438bb20c0b6b4dacdfb8fa3262  beyond2lte-usbc.conf
 fdca8ba7b7994b09f5fd9e23b8c3b425bb78318bc1c0a9b8dc0dac33e92c146f2c55c9c53fb1126f1ec5d330ac3fb9a94dc245cd0ab53ec9e20f6485f05fc1e2  usb-gadget-reconnect.sh

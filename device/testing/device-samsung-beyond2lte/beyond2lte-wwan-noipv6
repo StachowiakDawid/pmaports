@@ -1,0 +1,28 @@
+#!/bin/sh
+# beyond2lte: force ipv6.method=disabled on the mobile-broadband (gsm) data
+# connection. IPv6 on the data link means router solicitations, MLD/IGMP joins
+# and an IMS/RS packet stream that dark-wakes the modem (power finding #5,
+# docs/power/). ipv6.method is not settable as a NetworkManager connection
+# default (checked on NM 1.58), so it is applied here per-connection instead.
+#
+# Scoped to gsm-type devices: only the data connection (wwan0mbim0) matches.
+# The IMS/VoLTE PDN (wwan1) is managed by shannon-modem, not NetworkManager,
+# so it never matches and VoLTE is unaffected.
+#
+# Idempotent: once the profile stores "disabled" this is a no-op, so the
+# one-time reactivation only ever happens on the first connect after a reflash.
+
+iface="$1"
+action="$2"
+
+[ "$action" = "up" ] || exit 0
+[ "$(nmcli -g GENERAL.TYPE device show "$iface" 2>/dev/null)" = "gsm" ] || exit 0
+
+uuid="$CONNECTION_UUID"
+[ -n "$uuid" ] || exit 0
+
+if [ "$(nmcli -g ipv6.method con show "$uuid" 2>/dev/null)" != "disabled" ]; then
+	nmcli con mod "$uuid" ipv6.method disabled
+	# re-activate once so the new method takes effect (async: never block NM)
+	nmcli con up "$uuid" >/dev/null 2>&1 &
+fi
