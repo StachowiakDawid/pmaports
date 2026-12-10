@@ -1,0 +1,64 @@
+From b9bd92dd2a88724a4a7a0da0204f8921a5db2c1e Mon Sep 17 00:00:00 2001
+From: StachowiakDawid <dawidos234@gmail.com>
+Date: Tue, 8 Dec 2026 18:11:37 +0100
+Subject: [PATCH] arm64: dts: exynos9820: reserve the rest of the
+ debug-snapshot area
+
+Samsung's device tree reserves the whole debug-snapshot area: a header
+at 0xfd900000, the log buffers from 0xfd910000 to 0xffffffff and the
+s2d, arraydump and pstore buffers at 0xeb308000..0xed20ffff. Only
+log_kernel (our ramoops) was reserved here, so Linux used the rest as
+normal RAM.
+
+Parts of that memory are not kept coherent between UFS DMA and the
+caches of the Mongoose M4 cores: with a buffer at 0xfdb58000..
+0xfdbb7000 dirtied on CPU7 and filled by an O_DIRECT read, CPU6 kept
+seeing the old data in two of every eight cache lines, while every
+other physical page was fine. Pages that end up there get silently
+corrupted, which showed up as random crashes under Waydroid.
+
+Reserve the header and the remaining buffers as no-map.
+---
+ .../boot/dts/exynos/exynos9820-common.dtsi    | 26 +++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos9820-common.dtsi b/arch/arm64/boot/dts/exynos/exynos9820-common.dtsi
+index 70a0e99..7967f35 100644
+--- a/arch/arm64/boot/dts/exynos/exynos9820-common.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos9820-common.dtsi
+@@ -129,6 +129,32 @@ ramoops@fd910000 {
+ 			no-map;
+ 		};
+ 
++		/*
++		 * The rest of Samsung's debug-snapshot area. The stock
++		 * bootloader and firmware own these buffers; they must not be
++		 * handed to Linux as RAM. Used as normal memory, parts of
++		 * 0xfdb10000.. are not kept coherent between UFS DMA and the
++		 * Mongoose M4 caches (CPU6-7), so pages placed there are
++		 * silently corrupted.
++		 */
++		dss_header@fd900000 {
++			reg = <0x0 0xfd900000 0x10000>;
++			no-map;
++		};
++
++		/* log_platform, log_sfr, log_cachedump, log_etm, log_bcm,
++		 * log_llc, log_dbgc and log_kevents, back to back */
++		dss_logs@fdb10000 {
++			reg = <0x0 0xfdb10000 0x24f0000>;
++			no-map;
++		};
++
++		/* log_pstore, log_s2d and log_arraydump */
++		dss_s2d@eb308000 {
++			reg = <0x0 0xeb308000 0x1f08000>;
++			no-map;
++		};
++
+ 		el2_earlymem@9fd800000 {
+ 			reg = <0x9 0xfd800000 0x2800000>;
+ 			no-map;
+-- 
+2.56.1
+
