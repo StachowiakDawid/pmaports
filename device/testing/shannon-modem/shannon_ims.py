@@ -81,6 +81,21 @@ def is_emergency(target):
 
 # ---------------------------------------------------------------------------- redaction
 
+
+# SO_MARK for every IMS socket. The daemon sets SOCKET_MARK; its policy-routing rule
+# ("from <IMS address> fwmark SOCKET_MARK") then sends only the UA's own traffic into
+# the IMS PDN, never other programs' IPv6 that merely picked the IMS source address.
+SO_MARK = getattr(socket, "SO_MARK", None)      # Linux only
+SOCKET_MARK = 0
+
+
+def ims_socket(family, kind):
+    s = socket.socket(family, kind)
+    if SOCKET_MARK and SO_MARK is not None:
+        s.setsockopt(socket.SOL_SOCKET, SO_MARK, SOCKET_MARK)
+    return s
+
+
 class Redactor:
     """Removes identities, keys, digest values and IP addresses from log text."""
 
@@ -819,7 +834,7 @@ class Transport:
         return socket.AF_INET6 if ":" in str(ip) else socket.AF_INET
 
     def udp(self, name, ip, port):
-        s = socket.socket(self.family(ip), socket.SOCK_DGRAM)
+        s = ims_socket(self.family(ip), socket.SOCK_DGRAM)
         s.bind((str(ip), port))
         s.setblocking(False)
         self.socks[name] = s
@@ -827,7 +842,7 @@ class Transport:
         return s.getsockname()[1]
 
     def tcp_listen(self, name, ip, port):
-        s = socket.socket(self.family(ip), socket.SOCK_STREAM)
+        s = ims_socket(self.family(ip), socket.SOCK_STREAM)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind((str(ip), port))
         s.listen(4)
@@ -872,7 +887,7 @@ class Transport:
         key = (dest[0], dest[1], local_port)
         if local_port and key in self.tcp:
             return local_port
-        s = socket.socket(self.family(local_ip), socket.SOCK_STREAM)
+        s = ims_socket(self.family(local_ip), socket.SOCK_STREAM)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             if local_port and hasattr(socket, "SO_REUSEPORT"):
@@ -1957,7 +1972,7 @@ class ImsUa:
         fam = socket.AF_INET6 if ":" in self.local_ip else socket.AF_INET
         for _ in range(30):
             port = random.randrange(30000, 50000, 2)
-            s = socket.socket(fam, socket.SOCK_DGRAM)
+            s = ims_socket(fam, socket.SOCK_DGRAM)
             try:
                 s.bind((self.local_ip, port))
                 return s, port

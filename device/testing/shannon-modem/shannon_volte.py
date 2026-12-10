@@ -115,6 +115,11 @@ class ImsNet:
         self.link_id = conf.get("IMS_LINK_ID", "1")
         self.parent = conf.get("IMS_WWAN_DEV", "wwan0")
         self.table = conf.get("IMS_ROUTE_TABLE", "1002")
+        # Only sockets carrying this mark (all of the UA's) use the IMS table; 0 = match by
+        # source address alone (then any program's IPv6 that picks the IMS address as its
+        # source is routed into the IMS PDN and hangs there).
+        self.mark = conf.get("IMS_FWMARK", "0x1002")
+        ims.SOCKET_MARK = int(self.mark, 0)
         self.override = conf.get("IMS_LOCAL_IP") or None
         self.ra_wait = float(conf.get("IMS_RA_WAIT", "20"))
         self.log = log
@@ -191,12 +196,22 @@ class ImsNet:
             return None
         self.addr = addr
         fam = "-6" if ":" in addr else "-4"
-        self.run(fam, "rule", "del", "from", addr, "lookup", self.table)
-        self.run(fam, "rule", "add", "from", addr, "lookup", self.table, "pref", self.table)
+        self._rules_del(fam, addr)
+        self.run(fam, "rule", "add", "from", addr, *self._mark_sel(), "lookup", self.table,
+                 "pref", self.table)
         self.run(fam, "route", "replace", "default", "dev", self.dev, "table", self.table)
         self.log(f"ims: net: {self.dev} ready ({'IPv6 global' if fam == '-6' else 'IPv4'}, "
-                 f"policy table {self.table}, no main-table default route)")
+                 f"policy table {self.table} for fwmark {self.mark}, no main-table default route)")
         return addr
+
+    def _mark_sel(self):
+        return ("fwmark", self.mark) if int(self.mark, 0) else ()
+
+    def _rules_del(self, fam, addr):
+        # both forms: a daemon before IMS_FWMARK left a source-only rule behind
+        self.run(fam, "rule", "del", "from", addr, "lookup", self.table)
+        if self._mark_sel():
+            self.run(fam, "rule", "del", "from", addr, *self._mark_sel(), "lookup", self.table)
 
     def global6(self):
         rc, out = self.run("-6", "-o", "addr", "show", "dev", self.dev, "scope", "global")
@@ -211,7 +226,7 @@ class ImsNet:
     def down(self, shared_with=None):
         if self.addr:
             fam = "-6" if ":" in self.addr else "-4"
-            self.run(fam, "rule", "del", "from", self.addr, "lookup", self.table)
+            self._rules_del(fam, self.addr)
             self.run(fam, "route", "flush", "table", self.table)
         self.addr = None
         if self.dev != shared_with and self.exists():

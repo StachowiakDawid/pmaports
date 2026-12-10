@@ -482,6 +482,10 @@ class RtpMedia:
         if self.want_rtcp:
             try:
                 self.rtcp_sock = socket.socket(self.sock.family, socket.SOCK_DGRAM)
+                so_mark = getattr(socket, "SO_MARK", None)     # Linux only
+                mark = so_mark and self.sock.getsockopt(socket.SOL_SOCKET, so_mark)
+                if mark:        # same IMS policy route as the RTP socket
+                    self.rtcp_sock.setsockopt(socket.SOL_SOCKET, so_mark, mark)
                 self.rtcp_sock.bind((self.sock.getsockname()[0], self.sock.getsockname()[1] + 1))
             except OSError:
                 self.rtcp_sock = None
